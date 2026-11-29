@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Plak</title>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
 <style>
   :root { color-scheme: dark; --glow: 200, 200, 210; --b: 0; }
   * { box-sizing: border-box; }
@@ -16,6 +22,8 @@
   .photo.on { opacity: 1; }
   @keyframes drift { from { transform: scale(1.04) translate(0, 0); } to { transform: scale(1.14) translate(-1.5%, -1%); } }
   #shade { position: fixed; inset: 0; background: #000; opacity: .42; z-index: 0; pointer-events: none; }
+  #gl3d { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0; pointer-events: none; mix-blend-mode: screen; opacity: 0; transition: opacity 1.6s ease; }
+  #gl3d.on { opacity: .95; }
   #vig { position: fixed; inset: 0; z-index: 0; pointer-events: none;
     background: radial-gradient(ellipse at 50% 45%, transparent 35%, rgba(0,0,0,.8) 100%); }
   #credit { position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); max-width: 36vw; z-index: 1; font-size: 11px;
@@ -148,6 +156,7 @@
 <div class="photo" id="pA"></div>
 <div class="photo" id="pB"></div>
 <div id="shade"></div>
+<canvas id="gl3d"></canvas>
 <div id="vig"></div>
 <div id="stage"></div>
 <div id="status"></div>
@@ -171,6 +180,7 @@
       <button id="mCoverX" type="button" hidden>Kapağı kaldır</button>
       <button id="mBg" type="button">Arka plan ekle</button>
       <button id="mBgX" type="button" hidden>Arka planı kaldır</button>
+      <button id="m3d" type="button" hidden>3D arka plan: açık</button>
     </div>
     <button id="addBg" type="button" title="Plağın kapağı ve arka plan">Görünüm</button>
   </div>
@@ -664,6 +674,9 @@
     if (scBuf) { try { audio.currentTime = sc.pos / scBuf.sampleRate; } catch {} }
   }
 
+  // 3D arka plan (ayrı modül) buradan ses, plak hızı ve vuruşu okur
+  window.__plak = { spec: () => (an && !audio.paused ? fbuf : null), beat: () => beat, speed: () => wSpeed };
+
   /* ================= ana döngü ================= */
   let lastF = performance.now();
   function frame(ts) {
@@ -967,6 +980,7 @@
     $("mCover").textContent = s && s.cover ? "Kapağı değiştir" : "Kapak ekle";
     $("mBg").textContent = s && s.bgUser ? "Arka planı değiştir" : "Arka plan ekle";
     $("mCoverX").hidden = !(s && s.cover); $("mBgX").hidden = !(s && s.bgUser);
+    $("m3d").hidden = document.documentElement.dataset.gl !== "ready"; $("m3d").textContent = "3D arka plan: " + (gl3dOn() ? "açık" : "kapalı");
   }
   function removeBg() {
     const i = cur, s = slots[i];
@@ -983,9 +997,14 @@
     save(idx); toast("Kapak çıkarıldı"); refreshActs();
   }
   const needSong = () => { if (cur < 0 && loaded < 0) { toast("Önce bir şarkı ekle ve seç"); return true; } return false; };
-  $("addBg").addEventListener("click", () => { if (needSong()) return; refreshActs(); bgMenu.hidden = !bgMenu.hidden; });
-  $("mCover").addEventListener("click", () => { bgMenu.hidden = true; $("fileCover").click(); });
-  $("mBg").addEventListener("click", () => { bgMenu.hidden = true; $("fileBg").click(); });
+  const gl3dOn = () => { try { return localStorage.getItem("plak3d") !== "0"; } catch { return true; } };
+  $("addBg").addEventListener("click", () => { refreshActs(); bgMenu.hidden = !bgMenu.hidden; });
+  $("mCover").addEventListener("click", () => { bgMenu.hidden = true; if (!needSong()) $("fileCover").click(); });
+  $("mBg").addEventListener("click", () => { bgMenu.hidden = true; if (!needSong()) $("fileBg").click(); });
+  $("m3d").addEventListener("click", () => {
+    const on = !gl3dOn(); try { localStorage.setItem("plak3d", on ? "1" : "0"); } catch {}
+    dispatchEvent(new CustomEvent("plak3d", { detail: on })); bgMenu.hidden = true; toast(on ? "3D arka plan açık" : "3D arka plan kapalı");
+  });
   $("mCoverX").addEventListener("click", () => { bgMenu.hidden = true; removeCover(); });
   $("mBgX").addEventListener("click", () => { bgMenu.hidden = true; removeBg(); });
   addEventListener("pointerdown", e => { if (!e.target.closest("#bgWrap")) bgMenu.hidden = true; });
@@ -1075,6 +1094,218 @@
   setMessage("Şarkı dosyalarını (mp3) bu pencereye bırak.");
   restore().then(loadShared);
 })();
+</script>
+<script type="module">
+import * as THREE from "three";
+
+/* ============ 3D arka plan: müzikle dans eden dev plak olukları (parçacık alanı) ============ */
+const R0 = 1.6, R1 = 18, RINGS = 120, BANDS = 64, DEG = Math.PI / 180;
+
+const VERT = `
+uniform float uTime, uRot, uBeat, uPix, uSize, uAmp, uAlpha;
+uniform float uSpec[64];
+uniform vec3 uColA, uColB;
+uniform vec3 uMouse;
+uniform vec3 uRip[4];
+varying vec3 vCol;
+varying float vA;
+
+float spec(float x) {
+  float f = clamp(x, 0.0, 1.0) * 63.0;
+  int i = int(floor(f));
+  int j = min(i + 1, 63);
+  return mix(uSpec[i], uSpec[j], f - floor(f));
+}
+
+void main() {
+  float t = position.x, ang = position.y, rnd = position.z;
+  float r = ${R0.toFixed(2)} + t * ${(R1 - R0).toFixed(2)};
+  float a = ang + uRot;
+  float s = spec(pow(t, 0.72));
+  vec3 p = vec3(cos(a) * r, 0.0, sin(a) * r);
+
+  float h = s * uAmp * (0.85 + 0.3 * rnd) * (1.0 - 0.35 * t);
+  h += sin(r * 0.9 - uTime * 0.9 + rnd * 0.15) * 0.12 * (0.4 + t);
+  h += uBeat * 0.35 * exp(-t * 3.0);
+
+  float dm = length(p.xz - uMouse.xy);
+  h += uMouse.z * exp(-dm * dm * 0.35) * 0.9;
+  for (int k = 0; k < 4; k++) {
+    float age = uRip[k].z;
+    if (age >= 0.0) {
+      float d = length(p.xz - uRip[k].xy);
+      float front = age * 7.0;
+      h += exp(-pow(d - front, 2.0) * 0.35) * exp(-age * 0.9) * 1.6;
+    }
+  }
+  p.y = h;
+
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  gl_Position = projectionMatrix * mv;
+  float size = uSize * uPix * (1.0 + s * 1.6 + uBeat * 0.6) * (14.0 / max(1.0, -mv.z));
+  gl_PointSize = clamp(size, 1.0, 14.0 * uPix);
+
+  float fade = smoothstep(0.0, 0.06, t) * (1.0 - smoothstep(0.72, 1.0, t));
+  vCol = mix(uColA, uColB, t) * (0.95 + s * 1.7 + uBeat * 0.4);
+  vA = uAlpha * fade * (0.35 + 0.65 * rnd);
+}`;
+
+const FRAG = `
+varying vec3 vCol;
+varying float vA;
+void main() {
+  vec2 c = gl_PointCoord - 0.5;
+  float a = exp(-dot(c, c) * 14.0);
+  gl_FragColor = vec4(vCol, a * vA);
+}`;
+
+const html = document.documentElement;
+const fail = e => { console.warn("3D arka plan açılamadı:", e); html.dataset.gl = "fail"; };
+
+try {
+  const P = window.__plak, canvas = document.getElementById("gl3d");
+  if (!P || !canvas) throw new Error("hazır değil");
+  const mobile = Math.min(innerWidth, innerHeight) < 700 || /Mobi|Android|iPhone/i.test(navigator.userAgent);
+
+  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false, powerPreference: "high-performance" });
+  renderer.setClearColor(0x000000, 1);
+  let pr = Math.min(window.devicePixelRatio || 1, mobile ? 1.75 : 2);
+  renderer.setPixelRatio(pr);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(48, innerWidth / innerHeight, 0.1, 200);
+  camera.position.set(0, 8.5, 15.5);
+
+  // --- parçacıklar: her biri bir oluğa kilitli, alan yoğunluğu eşit ---
+  const COUNT = mobile ? 90000 : 190000;
+  const arr = new Float32Array(COUNT * 3), step = (R1 - R0) / RINGS;
+  for (let i = 0; i < COUNT; i++) {
+    const r = Math.sqrt(R0 * R0 + Math.random() * (R1 * R1 - R0 * R0));
+    const ring = Math.min(RINGS - 1, Math.floor(((r - R0) / (R1 - R0)) * RINGS));
+    arr[i * 3] = (ring + 0.5) / RINGS + (Math.random() - 0.5) * 0.12 / RINGS;
+    arr[i * 3 + 1] = Math.random() * Math.PI * 2;
+    arr[i * 3 + 2] = Math.random();
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(arr, 3));
+  const uni = {
+    uTime: { value: 0 }, uRot: { value: 0 }, uBeat: { value: 0 }, uPix: { value: pr },
+    uSize: { value: mobile ? 1.8 : 1.5 }, uAmp: { value: 2.6 }, uAlpha: { value: 0.75 },
+    uSpec: { value: new Float32Array(BANDS) },
+    uColA: { value: new THREE.Color(1, 0.6, 0.3) }, uColB: { value: new THREE.Color(1, 0.8, 0.6) },
+    uMouse: { value: new THREE.Vector3(0, 0, 0) },
+    uRip: { value: [0, 1, 2, 3].map(() => new THREE.Vector3(0, 0, -1)) },
+  };
+  const mat = new THREE.ShaderMaterial({
+    uniforms: uni, vertexShader: VERT, fragmentShader: FRAG,
+    transparent: true, depthWrite: false, depthTest: false, blending: THREE.AdditiveBlending,
+  });
+  const points = new THREE.Points(geo, mat);
+  points.frustumCulled = false;
+  scene.add(points);
+
+  // --- bloom (parlama): yüklenemezse sahne yine çizilir ---
+  let composer = null, bloom = null;
+  const makeBloom = async () => {
+    try {
+      const [{ EffectComposer }, { RenderPass }, { UnrealBloomPass }, { OutputPass }] = await Promise.all([
+        import("three/addons/postprocessing/EffectComposer.js"), import("three/addons/postprocessing/RenderPass.js"),
+        import("three/addons/postprocessing/UnrealBloomPass.js"), import("three/addons/postprocessing/OutputPass.js"),
+      ]);
+      const c = new EffectComposer(renderer);
+      c.setPixelRatio(pr); c.setSize(innerWidth, innerHeight);
+      c.addPass(new RenderPass(scene, camera));
+      bloom = new UnrealBloomPass(new THREE.Vector2(innerWidth, innerHeight), 0.6, 0.6, 0.15);
+      c.addPass(bloom); c.addPass(new OutputPass());
+      composer = c;
+    } catch (e) { console.warn("bloom yüklenemedi, düz çizim:", e); }
+  };
+
+  const resize = () => {
+    renderer.setSize(innerWidth, innerHeight, false);
+    camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+    if (composer) { composer.setPixelRatio(pr); composer.setSize(innerWidth, innerHeight); }
+  };
+  addEventListener("resize", resize); resize();
+
+  // --- ses: 64 bantlı, yumuşatılmış spektrum ---
+  const sm = new Float32Array(BANDS), lo = new Int32Array(BANDS), hi = new Int32Array(BANDS);
+  for (let b = 0; b < BANDS; b++) {
+    lo[b] = 1 + Math.floor(190 * Math.pow(b / BANDS, 2.2));
+    hi[b] = Math.max(lo[b] + 1, 1 + Math.floor(190 * Math.pow((b + 1) / BANDS, 2.2)));
+  }
+  const readSpectrum = dt => {
+    const f = P.spec(), up = 1 - Math.exp(-dt * 28), down = 1 - Math.exp(-dt * 5);
+    for (let b = 0; b < BANDS; b++) {
+      let v = 0;
+      if (f) { let s = 0; for (let k = lo[b]; k < hi[b]; k++) s += f[k]; v = Math.pow(s / (hi[b] - lo[b]) / 255, 1.4); }
+      sm[b] += (v - sm[b]) * (v > sm[b] ? up : down);
+      uni.uSpec.value[b] = sm[b];
+    }
+  };
+
+  // --- renk: şarkının parıltı rengi ---
+  const tmp = new THREE.Color(), white = new THREE.Color(1, 1, 1), tgtA = new THREE.Color(), tgtB = new THREE.Color();
+  let colT = -1;
+  const readColor = now => {
+    if (now - colT < 400) return; colT = now;
+    const g = getComputedStyle(html).getPropertyValue("--glow").split(",").map(Number);
+    if (g.length < 3 || g.some(isNaN)) return;
+    tgtA.setRGB(g[0] / 255, g[1] / 255, g[2] / 255, THREE.SRGBColorSpace);
+    tgtB.copy(tgtA).offsetHSL(0.07, 0, 0.06).lerp(white, 0.25);
+  };
+
+  // --- etkileşim: imleç kabartır, tıklama dalga yayar ---
+  const ndc = new THREE.Vector2(0, 0), ray = new THREE.Raycaster(), plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hit = new THREE.Vector3();
+  let moveT = -9, ripI = 0, mStr = 0;
+  const pick = () => { ray.setFromCamera(ndc, camera); return ray.ray.intersectPlane(plane, hit) ? hit : null; };
+  addEventListener("pointermove", e => { ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight * 2 - 1)); moveT = performance.now() / 1000; }, { passive: true });
+  addEventListener("pointerdown", e => {
+    if (e.target.closest && e.target.closest("#rec, #list, #adds, #bar, button, input, a")) return;
+    ndc.set(e.clientX / innerWidth * 2 - 1, -(e.clientY / innerHeight * 2 - 1));
+    const h = pick(); if (!h) return;
+    ripI = (ripI + 1) & 3; uni.uRip.value[ripI].set(h.x, h.z, 0);
+  }, { passive: true });
+
+  // --- kalite ayarı: yavaşsa otomatik düşür ---
+  let level = 0, warm = 0, acc = 0, cnt = 0;
+  const degrade = () => {
+    level++;
+    if (level === 1) pr = Math.min(pr, 1.5);
+    else if (level === 2) geo.setDrawRange(0, Math.floor(COUNT * 0.65));
+    else { pr = 1; composer = null; geo.setDrawRange(0, Math.floor(COUNT * 0.45)); }
+    renderer.setPixelRatio(pr); uni.uPix.value = pr; resize();
+  };
+
+  let last = performance.now(), raf = 0, on = true, time = 0, rot = 0, camX = 0, camY = 8.5;
+  const loop = now => {
+    raf = requestAnimationFrame(loop);
+    const dt = Math.min(0.05, (now - last) / 1000); last = now; time += dt;
+    readSpectrum(dt); readColor(now);
+    uni.uColA.value.lerp(tgtA, 1 - Math.exp(-dt * 2.5)); uni.uColB.value.lerp(tgtB, 1 - Math.exp(-dt * 2.5));
+    rot += P.speed() * DEG * 0.22 * dt;
+    uni.uTime.value = time; uni.uRot.value = rot; uni.uBeat.value = P.beat();
+    for (const r of uni.uRip.value) if (r.z >= 0) { r.z += dt; if (r.z > 6) r.z = -1; }
+    const h = pick(), near = now / 1000 - moveT < 2;
+    mStr += (((h && near) ? 0.55 : 0) - mStr) * (1 - Math.exp(-dt * 4));
+    if (h) uni.uMouse.value.set(h.x, h.z, mStr); else uni.uMouse.value.z = mStr;
+    camX += ((ndc.x * 2.6 + Math.sin(time * 0.12) * 0.8) - camX) * (1 - Math.exp(-dt * 2));
+    camY += ((8.5 + ndc.y * 1.2 + Math.sin(time * 0.09) * 0.3) - camY) * (1 - Math.exp(-dt * 2));
+    camera.position.set(camX, camY, 15.5); camera.lookAt(0, 0.2, 0);
+    composer ? composer.render() : renderer.render(scene, camera);
+    if (++warm > 150) { acc += dt; if (++cnt >= 90) { if (acc / cnt > 1 / 40 && level < 3) degrade(); acc = 0; cnt = 0; } }
+  };
+  const setOn = v => {
+    on = v; cancelAnimationFrame(raf);
+    canvas.style.display = v ? "" : "none";
+    if (v) { last = performance.now(); raf = requestAnimationFrame(loop); requestAnimationFrame(() => canvas.classList.add("on")); } else canvas.classList.remove("on");
+  };
+  addEventListener("plak3d", e => setOn(!!e.detail));
+  let want = true; try { want = localStorage.getItem("plak3d") !== "0"; } catch {}
+  html.dataset.gl = "ready";
+  setOn(want);
+  makeBloom();
+} catch (e) { fail(e); }
 </script>
 </body>
 </html>

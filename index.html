@@ -4,6 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Plak</title>
+<meta name="theme-color" content="#0b0b10">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Plak">
 <script type="importmap">
 { "imports": {
   "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
@@ -1058,7 +1065,7 @@
   async function loadShared() {
     let items;
     toast("Şarkılar kontrol ediliyor…");
-    try { const r = await fetch("songs/manifest.json", { cache: "no-cache" }); if (!r.ok) { toast("manifest.json bulunamadı (" + r.status + ")"); return; } items = await r.json(); } catch (e) { toast("manifest.json okunamadı"); console.error(e); return; }
+    try { const r = await fetch("songs/manifest.json", { cache: "no-cache" }); if (!r.ok) { toast("manifest.json bulunamadı (" + r.status + ")"); return; } items = await r.json(); } catch (e) { toast(location.protocol === "file:" ? "Şarkılar için siteyi github.io adresinden aç (dosyaya çift tıklayınca songs klasörü okunamaz)" : "manifest.json okunamadı"); console.error(e); return; }
     if (!Array.isArray(items)) { toast("manifest.json formatı yanlış"); return; }
     const getCover = async (s, it) => {
       if (!it.cover || s.sharedCover) return;
@@ -1093,6 +1100,15 @@
   setWheel();
   setMessage("Şarkı dosyalarını (mp3) bu pencereye bırak.");
   restore().then(loadShared);
+
+  /* internetsiz kullanım: ilk açılışta her şeyi cihaza kaydeder (sw.js) */
+  if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+    navigator.serviceWorker.addEventListener("message", e => {
+      const d = e.data || {};
+      if (d.type === "offline-ready") toast(d.total && d.ok < d.total ? "İnternetsiz hazır: " + d.ok + "/" + d.total + " dosya" : "İnternetsiz kullanıma hazır ✓");
+    });
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+  }
 })();
 </script>
 <script type="module">

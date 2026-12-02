@@ -1,15 +1,6 @@
-{
-  "name": "Plak",
-  "short_name": "Plak",
-  "description": "spotify but no wifi",
-  "start_url": "./",
-  "scope": "./",
-  "display": "standalone",
-  "background_color": "#0b0b10",
-  "theme_color": "#0b0b10",
-  "icons": [
-    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
-    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
-  ]
-}
+[
+  { "file": "This_I_Love.mp3", "lrc": "This_I_Love.lrc", "cover": "This_I_Love.jpg" },
+  { "file": "Good_Looking.m4a", "lrc": "Good_Looking.lrc", "cover": "Good_Looking.jpg" },
+  { "file": "Loverboy.m4a", "lrc": "Loverboy.lrc", "cover": "Loverboy.jpg" },
+  { "file": "Creep.mp3", "lrc": "Creep.lrc", "cover": "Creep.jpg", "title": "Creep" }
+]
